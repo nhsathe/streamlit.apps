@@ -71,23 +71,25 @@ def create_model(distances, population, P, objective_type, r_max=None):
     # Objective functions
     if objective_type == 'P-Median':
         model.objective = pyo.Objective(
-            expr=sum(model.x[i, j] * model.d[i, j] for i in model.I for j in model.J),
+            expr=sum(model.x[i, j] * model.d[i, j] * model.population[j] for i in model.I for j in model.J),
             sense=pyo.minimize
         )
     elif objective_type == 'K-Center':
         model.objective = pyo.Objective(expr=model.z_max, sense=pyo.minimize)
         
     elif objective_type == 'MCLP':
+        model.covered = pyo.Var(model.J, within=pyo.Binary)
         model.objective = pyo.Objective(
-            expr=sum(model.x[i, j] * model.population[j] for i in model.I for j in model.J),
+            expr=sum(model.population[j] * model.covered[j] for j in model.J),
             sense=pyo.maximize
         )
     
     # Constraints
-    model.zip_code_assignment = pyo.Constraint(
-        model.J,
-        rule=lambda model, j: sum(model.x[i, j] for i in model.I) == 1
-    )
+    if objective_type != 'MCLP':
+        model.zip_code_assignment = pyo.Constraint(
+            model.J,
+            rule=lambda model, j: sum(model.x[i, j] for i in model.I) == 1
+        )
     
     model.number_support_center = pyo.Constraint(
         expr=sum(model.y[i] for i in model.I) == P
@@ -105,11 +107,11 @@ def create_model(distances, population, P, objective_type, r_max=None):
             rule=lambda model, i, j: model.z_max >= model.x[i, j] * model.d[i, j]
         )
 
-    # Additional constraints for MCLP:
+    # MCLP: a location counts as covered only if an open center is within r_max
     if objective_type == 'MCLP':
         model.coverage_constraint = pyo.Constraint(
-            model.I,  
-            rule=lambda model, i: sum(model.x[i, j] for j in model.J if model.d[i, j] <= r_max) >= model.y[i]
+            model.J,
+            rule=lambda model, j: model.covered[j] <= sum(model.y[i] for i in model.I if model.d[i, j] <= r_max)
         )
 
     return model
@@ -179,17 +181,20 @@ def main():
             return
 
         # Extract results
-        support_centers = [Zipcode1[i - 1] for i in model.I if pyo.value(model.y[i]) == 1]
+        support_centers = [Zipcode1[i - 1] for i in model.I if pyo.value(model.y[i]) > 0.5]
         assignments = {zipcode: [] for zipcode in support_centers}
 
         # Display support centers
         st.write("Selected support center locations:")
         st.dataframe(support_centers, column_config={"value": "Support Center Locations"})
 
-        for i in model.I:
-            for j in model.J:
-                if pyo.value(model.x[i, j]) == 1:
-                    assignments[Zipcode1[i - 1]].append(Zipcode1[j - 1])
+        # Assign each location to its nearest selected center
+        # (for MCLP, only locations within the coverage radius)
+        centers = [i for i in model.I if pyo.value(model.y[i]) > 0.5]
+        for j in model.J:
+            nearest = min(centers, key=lambda i: model.d[i, j])
+            if objective_type != 'MCLP' or model.d[nearest, j] <= r_max:
+                assignments[Zipcode1[nearest - 1]].append(Zipcode1[j - 1])
 
         # Display allocations
         st.write("Allocations:")
@@ -241,7 +246,7 @@ def main():
             marker=dict(size=8, color='red'),
             hovertext=other_hovertext,
             hoverinfo='text',
-            name='Served Locations'
+            name='Other Locations'
         ))
         
         # Prepare to add arcs connecting locations to their assigned support centers
